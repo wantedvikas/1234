@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>File by Light</title>
+<title>File by Light v2</title>
 <style>
   :root {
-    --bg: #0e0f11;
+    --bg: #0e0f12;
     --surface: #17191f;
     --border: #2a2d36;
     --text: #f2f3f5;
@@ -44,11 +44,7 @@
     justify-content: space-between;
     align-items: center;
   }
-  .brand {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--muted);
-  }
+  .brand { font-size: 14px; font-weight: 600; color: var(--muted); }
   .pill {
     font-size: 12px;
     font-weight: 600;
@@ -63,12 +59,7 @@
     border-color: var(--accent);
     color: var(--accent-ink);
   }
-  h1 {
-    font-size: 28px;
-    line-height: 1.15;
-    margin: 6px 0 0;
-    letter-spacing: -0.02em;
-  }
+  h1 { font-size: 28px; line-height: 1.15; margin: 6px 0 0; letter-spacing: -0.02em; }
   p { margin: 0; color: var(--muted); font-size: 15px; }
   .note {
     font-size: 13px;
@@ -163,7 +154,7 @@
 <body>
 <main>
   <header>
-    <span class="brand">File by Light</span>
+    <span class="brand">File by Light v2</span>
     <span id="net-pill" class="pill" role="status">Network is on</span>
   </header>
 
@@ -175,7 +166,7 @@
       <button id="btn-go-send" type="button" class="primary big">Send</button>
       <button id="btn-go-scan" type="button" class="big">Scan</button>
     </div>
-    <p class="note">Transfers about 2 to 3 KB per second at 12–15 FPS. Best for files up to a few hundred KB. Keep screen brightness high and avoid glare.</p>
+    <p class="note">56x56 high-contrast B&W grid with Reed-Solomon error correction (repairs up to 32 corrupted bytes per frame) and Fountain codes.</p>
     <p class="note">Not locked. Anyone who can point a camera at your screen can receive the file.</p>
   </section>
 
@@ -191,10 +182,10 @@
         <input id="file-input" class="sr-only" type="file">
       </label>
       <select id="fps-select" aria-label="Frames per second" style="flex: 0.55;">
-        <option value="8">8 FPS</option>
-        <option value="12" selected>12 FPS</option>
+        <option value="6">6 FPS</option>
+        <option value="10" selected>10 FPS</option>
+        <option value="12">12 FPS</option>
         <option value="15">15 FPS</option>
-        <option value="20">20 FPS</option>
       </select>
     </div>
     <button id="btn-tx" type="button" class="primary" disabled>Start sending</button>
@@ -207,7 +198,7 @@
   <section id="screen-scan" class="stack hidden">
     <div class="stage dark">
       <video id="rx-video" playsinline muted autoplay></video>
-      <canvas id="rx-overlay" class="overlay" width="480" height="480"></canvas>
+      <canvas id="rx-overlay" class="overlay" width="540" height="540"></canvas>
     </div>
     <div id="scan-error" class="error-box hidden" role="alert"></div>
     <div class="stack" style="gap: 4px;">
@@ -227,53 +218,190 @@
   'use strict';
 
   // =========================================================================
-  // 1. OPTICAL MODEM CONSTANTS & PROTOCOL
+  // 1. GRID & PROTOCOL CONSTANTS (56x56 B&W + 2x RS(187, 155))
   // =========================================================================
-  const GRID = 28;              // 28x28 cells
-  const QUIET = 2;              // 2-cell white border on all sides -> 32x32 total
-  const TOTAL_CELLS = GRID + QUIET * 2; // 32
-  const PIECE_BYTES = 178;      // Payload bytes per frame
-  const PKT_BYTES = 186;        // 2 (id) + 2 (seq) + 178 (piece) + 4 (crc32)
+  const GRID = 56;
+  const QUIET = 2;
+  const TOTAL_CELLS = GRID + QUIET * 2; // 60
+  const RS_N = 187;
+  const RS_K = 155;
+  const RS_PARITY = RS_N - RS_K;        // 32 parity bytes -> corrects 16 bytes per codeword
+  const FRAME_BYTES = RS_N * 2;         // 374 bytes = 2992 bits (exact!)
+  const PKT_BYTES = RS_K * 2;           // 310 bytes
+  const PIECE_BYTES = 302;              // 2 (id) + 2 (seq) + 302 (piece) + 4 (crc32) = 310
   const HEADER_SEQ = 0xFFFF;
 
-  // Regular tetrahedron in RGB space (equal mutual distance = 360.6)
-  const PALETTE = [
-    [0, 0, 0],         // 00: Black
-    [255, 255, 0],     // 01: Yellow
-    [0, 255, 255],     // 10: Cyan
-    [255, 0, 255]      // 11: Magenta
-  ];
-  const PALETTE_HEX = ['#000000', '#ffff00', '#00ffff', '#ff00ff'];
-
-  // Calibration cells placed just right of top-left finder: (row 0, col 3..6)
-  const CAL_CELLS = [
-    [3, 0], [4, 0], [5, 0], [6, 0]
-  ];
-
-  // Build list of data cell coordinates (row-major, skipping 4 corners & 4 cal cells)
-  function isFinderCell(c, r) {
-    const tl = (c < 3 && r < 3);
-    const tr = (c >= GRID - 3 && r < 3);
-    const bl = (c < 3 && r >= GRID - 3);
-    const br = (c >= GRID - 3 && r >= GRID - 3);
-    return tl || tr || bl || br;
-  }
-  function isCalCell(c, r) {
-    return r === 0 && c >= 3 && c <= 6;
+  // Reserve 6x6 in each corner (5x5 finder + 1-cell white separator)
+  function isCornerZone(c, r) {
+    return (c < 6 && r < 6) ||
+           (c >= GRID - 6 && r < 6) ||
+           (c < 6 && r >= GRID - 6) ||
+           (c >= GRID - 6 && r >= GRID - 6);
   }
 
   const DATA_CELLS = [];
   for (let r = 0; r < GRID; r++) {
     for (let c = 0; c < GRID; c++) {
-      if (!isFinderCell(c, r) && !isCalCell(c, r)) {
-        DATA_CELLS.push([c, r]);
-      }
+      if (!isCornerZone(c, r)) DATA_CELLS.push([c, r]);
     }
   }
-  // 784 - 36 - 4 = 744 cells = 1488 bits = 186 bytes exact!
+  // 56*56 - 4*36 = 2992 cells = 374 bytes exact
 
   // =========================================================================
-  // 2. CRC-32, PRNG & GF(2) FOUNTAIN SOLVER
+  // 2. GF(256) REED-SOLOMON RS(187, 155) (poly 0x11D, fcr = 0)
+  // =========================================================================
+  const GF_EXP = new Uint8Array(512);
+  const GF_LOG = new Uint8Array(256);
+  {
+    let x = 1;
+    for (let i = 0; i < 255; i++) {
+      GF_EXP[i] = x;
+      GF_LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11D;
+    }
+    for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+  }
+  function gfMul(a, b) {
+    return (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+  }
+  function gfDiv(a, b) {
+    if (a === 0) return 0;
+    return GF_EXP[(GF_LOG[a] + 255 - GF_LOG[b]) % 255];
+  }
+
+  // Generator polynomial g(x) = prod_{i=0..31} (x - alpha^i), highest degree first
+  const RS_GEN = new Uint8Array(RS_PARITY + 1);
+  {
+    let g = [1];
+    for (let i = 0; i < RS_PARITY; i++) {
+      const root = GF_EXP[i];
+      const next = new Array(g.length + 1).fill(0);
+      for (let j = 0; j < g.length; j++) {
+        next[j] ^= g[j];
+        next[j + 1] ^= gfMul(g[j], root);
+      }
+      g = next;
+    }
+    for (let i = 0; i <= RS_PARITY; i++) RS_GEN[i] = g[i];
+  }
+
+  function rsEncode(msg) {
+    const out = new Uint8Array(RS_N);
+    out.set(msg, 0);
+    for (let i = 0; i < RS_K; i++) {
+      const coef = out[i];
+      if (coef !== 0) {
+        for (let j = 1; j <= RS_PARITY; j++) {
+          out[i + j] ^= gfMul(RS_GEN[j], coef);
+        }
+      }
+    }
+    out.set(msg, 0);
+    return out;
+  }
+
+  function rsDecode(cwIn) {
+    const cw = new Uint8Array(cwIn);
+    const syn = new Uint8Array(RS_PARITY);
+    let hasErr = false;
+    for (let j = 0; j < RS_PARITY; j++) {
+      let s = 0;
+      const a = GF_EXP[j];
+      for (let i = 0; i < RS_N; i++) s = gfMul(s, a) ^ cw[i];
+      syn[j] = s;
+      if (s !== 0) hasErr = true;
+    }
+    if (!hasErr) return { ok: true, fixed: 0, msg: cw.subarray(0, RS_K) };
+
+    // Berlekamp-Massey
+    let C = new Uint8Array([1]);
+    let B = new Uint8Array([1]);
+    let L = 0, m = 1, b = 1;
+    for (let n = 0; n < RS_PARITY; n++) {
+      let d = syn[n];
+      for (let i = 1; i <= L; i++) d ^= gfMul(C[i], syn[n - i]);
+      if (d === 0) {
+        m++;
+      } else {
+        const T = C.slice();
+        const coef = gfDiv(d, b);
+        const newLen = Math.max(C.length, B.length + m);
+        const nextC = new Uint8Array(newLen);
+        nextC.set(C, 0);
+        for (let i = 0; i < B.length; i++) nextC[i + m] ^= gfMul(coef, B[i]);
+        C = nextC;
+        if (2 * L <= n) {
+          L = n + 1 - L;
+          B = T;
+          b = d;
+          m = 1;
+        } else {
+          m++;
+        }
+      }
+    }
+    if (L > (RS_PARITY >> 1)) return { ok: false, fixed: 0, msg: null };
+
+    // Chien search
+    const errPos = [];
+    for (let i = 0; i < RS_N; i++) {
+      const deg = RS_N - 1 - i;
+      const xInv = GF_EXP[(255 - (deg % 255)) % 255];
+      let sum = 0, xp = 1;
+      for (let j = 0; j <= L; j++) {
+        sum ^= gfMul(C[j], xp);
+        xp = gfMul(xp, xInv);
+      }
+      if (sum === 0) errPos.push(i);
+    }
+    if (errPos.length !== L) return { ok: false, fixed: 0, msg: null };
+
+    // Error evaluator Omega(x) = S(x) * C(x) mod x^RS_PARITY
+    const omega = new Uint8Array(RS_PARITY);
+    for (let i = 0; i < RS_PARITY; i++) {
+      let sum = 0;
+      for (let j = 0; j <= L && j <= i; j++) {
+        sum ^= gfMul(syn[i - j], C[j]);
+      }
+      omega[i] = sum;
+    }
+
+    // Forney algorithm (fcr = 0)
+    for (let k = 0; k < errPos.length; k++) {
+      const pos = errPos[k];
+      const deg = RS_N - 1 - pos;
+      const xk = GF_EXP[deg % 255];
+      const xInv = GF_EXP[(255 - (deg % 255)) % 255];
+
+      let num = 0, xp = 1;
+      for (let j = 0; j < RS_PARITY; j++) {
+        num ^= gfMul(omega[j], xp);
+        xp = gfMul(xp, xInv);
+      }
+      let den = 0;
+      xp = 1;
+      const xInv2 = gfMul(xInv, xInv);
+      for (let j = 1; j <= L; j += 2) {
+        den ^= gfMul(C[j], xp);
+        xp = gfMul(xp, xInv2);
+      }
+      if (den === 0) return { ok: false, fixed: 0, msg: null };
+      cw[pos] ^= gfDiv(gfMul(xk, num), den);
+    }
+
+    // Re-verify syndromes
+    for (let j = 0; j < RS_PARITY; j++) {
+      let s = 0;
+      const a = GF_EXP[j];
+      for (let i = 0; i < RS_N; i++) s = gfMul(s, a) ^ cw[i];
+      if (s !== 0) return { ok: false, fixed: 0, msg: null };
+    }
+    return { ok: true, fixed: L, msg: cw.subarray(0, RS_K) };
+  }
+
+  // =========================================================================
+  // 3. CRC-32, PRNG, INTERLEAVED FRAME PACKING & GF(2) FOUNTAIN SOLVER
   // =========================================================================
   function mulberry32(seed) {
     let a = seed >>> 0;
@@ -299,38 +427,64 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
 
-  // Fixed XOR mask to balance color distribution across the grid
-  const PKT_MASK = new Uint8Array(PKT_BYTES);
+  // Mask so B&W cells are always balanced (~50% black, ~50% white)
+  const FRAME_MASK = new Uint8Array(FRAME_BYTES);
   {
-    const rng = mulberry32(0x4C494748);
-    for (let i = 0; i < PKT_BYTES; i++) PKT_MASK[i] = rng() & 0xFF;
+    const rng = mulberry32(0x4C494732);
+    for (let i = 0; i < FRAME_BYTES; i++) FRAME_MASK[i] = rng() & 0xFF;
   }
 
-  function buildPacket(transferId, seq, piece178) {
+  function buildFrameBytes(transferId, seq, piece302) {
     const pkt = new Uint8Array(PKT_BYTES);
     pkt[0] = (transferId >>> 8) & 0xFF;
     pkt[1] = transferId & 0xFF;
     pkt[2] = (seq >>> 8) & 0xFF;
     pkt[3] = seq & 0xFF;
-    pkt.set(piece178.subarray(0, PIECE_BYTES), 4);
-    const c = crc32(pkt, 0, 182);
-    pkt[182] = (c >>> 24) & 0xFF;
-    pkt[183] = (c >>> 16) & 0xFF;
-    pkt[184] = (c >>> 8) & 0xFF;
-    pkt[185] = c & 0xFF;
-    for (let i = 0; i < PKT_BYTES; i++) pkt[i] ^= PKT_MASK[i];
-    return pkt;
+    pkt.set(piece302.subarray(0, PIECE_BYTES), 4);
+    const c = crc32(pkt, 0, PKT_BYTES - 4);
+    pkt[PKT_BYTES - 4] = (c >>> 24) & 0xFF;
+    pkt[PKT_BYTES - 3] = (c >>> 16) & 0xFF;
+    pkt[PKT_BYTES - 2] = (c >>> 8) & 0xFF;
+    pkt[PKT_BYTES - 1] = c & 0xFF;
+
+    const cw0 = rsEncode(pkt.subarray(0, RS_K));
+    const cw1 = rsEncode(pkt.subarray(RS_K, PKT_BYTES));
+
+    // Byte-interleave cw0 and cw1, then XOR with whitening mask
+    const frame = new Uint8Array(FRAME_BYTES);
+    for (let i = 0; i < RS_N; i++) {
+      frame[i * 2] = cw0[i] ^ FRAME_MASK[i * 2];
+      frame[i * 2 + 1] = cw1[i] ^ FRAME_MASK[i * 2 + 1];
+    }
+    return frame;
   }
 
-  function parsePacket(masked186) {
+  function parseFrameBytes(frame374) {
+    const cw0 = new Uint8Array(RS_N);
+    const cw1 = new Uint8Array(RS_N);
+    for (let i = 0; i < RS_N; i++) {
+      cw0[i] = frame374[i * 2] ^ FRAME_MASK[i * 2];
+      cw1[i] = frame374[i * 2 + 1] ^ FRAME_MASK[i * 2 + 1];
+    }
+    const r0 = rsDecode(cw0);
+    if (!r0.ok) return null;
+    const r1 = rsDecode(cw1);
+    if (!r1.ok) return null;
+
     const pkt = new Uint8Array(PKT_BYTES);
-    for (let i = 0; i < PKT_BYTES; i++) pkt[i] = masked186[i] ^ PKT_MASK[i];
-    const expected = (((pkt[182] << 24) | (pkt[183] << 16) | (pkt[184] << 8) | pkt[185]) >>> 0);
-    if (crc32(pkt, 0, 182) !== expected) return null;
+    pkt.set(r0.msg, 0);
+    pkt.set(r1.msg, RS_K);
+
+    const expected = (
+      ((pkt[PKT_BYTES - 4] << 24) | (pkt[PKT_BYTES - 3] << 16) |
+       (pkt[PKT_BYTES - 2] << 8) | pkt[PKT_BYTES - 1]) >>> 0
+    );
+    if (crc32(pkt, 0, PKT_BYTES - 4) !== expected) return null;
     return {
       transferId: (pkt[0] << 8) | pkt[1],
       seq: (pkt[2] << 8) | pkt[3],
-      piece: pkt.slice(4, 182)
+      piece: pkt.slice(4, 4 + PIECE_BYTES),
+      fixedBytes: r0.fixed + r1.fixed
     };
   }
 
@@ -433,7 +587,7 @@
   }
 
   // =========================================================================
-  // 3. FILE HEADER PACKING & GZIP
+  // 4. HEADER & GZIP
   // =========================================================================
   function buildHeaderPiece(totalLen, fullCrc, isGzip, filename, mime) {
     const piece = new Uint8Array(PIECE_BYTES);
@@ -448,8 +602,8 @@
     piece[8] = isGzip ? 1 : 0;
 
     const enc = new TextEncoder();
-    const nameBytes = enc.encode(filename || 'file.bin').subarray(0, 100);
-    const mimeBytes = enc.encode(mime || 'application/octet-stream').subarray(0, 60);
+    const nameBytes = enc.encode(filename || 'file.bin').subarray(0, 140);
+    const mimeBytes = enc.encode(mime || 'application/octet-stream').subarray(0, 100);
     piece[9] = nameBytes.length;
     piece[10] = mimeBytes.length;
     piece.set(nameBytes, 11);
@@ -465,20 +619,22 @@
     const mimeLen = piece[10];
     if (totalLen === 0 || totalLen > 20000000 || 11 + nameLen + mimeLen > PIECE_BYTES) return null;
     const dec = new TextDecoder();
-    const filename = dec.decode(piece.subarray(11, 11 + nameLen)) || 'file.bin';
-    const mime = dec.decode(piece.subarray(11 + nameLen, 11 + nameLen + mimeLen)) || 'application/octet-stream';
-    return { totalLen, fullCrc, isGzip, filename, mime };
+    return {
+      totalLen,
+      fullCrc,
+      isGzip,
+      filename: dec.decode(piece.subarray(11, 11 + nameLen)) || 'file.bin',
+      mime: dec.decode(piece.subarray(11 + nameLen, 11 + nameLen + mimeLen)) || 'application/octet-stream'
+    };
   }
 
   async function tryGzip(bytes) {
     if (typeof CompressionStream === 'undefined') return { data: bytes, gzip: false };
     try {
       const cs = new CompressionStream('gzip');
-      const writer = cs.writable.getWriter();
-      writer.write(bytes);
-      writer.close();
-      const buf = await new Response(cs.readable).arrayBuffer();
-      const out = new Uint8Array(buf);
+      const w = cs.writable.getWriter();
+      w.write(bytes); w.close();
+      const out = new Uint8Array(await new Response(cs.readable).arrayBuffer());
       if (out.length < bytes.length) return { data: out, gzip: true };
     } catch (_) {}
     return { data: bytes, gzip: false };
@@ -487,24 +643,21 @@
   async function tryGunzip(bytes) {
     if (typeof DecompressionStream === 'undefined') return bytes;
     const ds = new DecompressionStream('gzip');
-    const writer = ds.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
-    return new Uint8Array(buf);
+    const w = ds.writable.getWriter();
+    w.write(bytes); w.close();
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
   }
 
   // =========================================================================
-  // 4. OPTICAL RENDERER (SENDER)
+  // 5. B&W OPTICAL RENDERER (56x56 + 5x5 FINDERS)
   // =========================================================================
-  function drawFrame(ctx, size, pkt186) {
+  function drawFrame(ctx, size, frameBytes) {
     const cell = size / TOTAL_CELLS;
-    // White quiet zone
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, size, size);
 
-    const drawCell = (c, r, color) => {
-      ctx.fillStyle = color;
+    ctx.fillStyle = '#000000';
+    const fillCell = (c, r) => {
       ctx.fillRect(
         Math.floor((c + QUIET) * cell),
         Math.floor((r + QUIET) * cell),
@@ -513,44 +666,35 @@
       );
     };
 
-    // 4 corner 3x3 finder targets (black outer ring, white center)
-    const corners = [[0, 0], [GRID - 3, 0], [0, GRID - 3], [GRID - 3, GRID - 3]];
+    // 4 corner 5x5 concentric finders (black 5x5, white 3x3, black 1x1 center)
+    const corners = [[0, 0], [GRID - 5, 0], [0, GRID - 5], [GRID - 5, GRID - 5]];
     for (const [cx, cy] of corners) {
-      for (let dr = 0; dr < 3; dr++) {
-        for (let dc = 0; dc < 3; dc++) {
-          drawCell(cx + dc, cy + dr, (dr === 1 && dc === 1) ? '#ffffff' : '#000000');
+      for (let dr = 0; dr < 5; dr++) {
+        for (let dc = 0; dc < 5; dc++) {
+          const isOuter = dr === 0 || dr === 4 || dc === 0 || dc === 4;
+          const isCenter = dr === 2 && dc === 2;
+          if (isOuter || isCenter) fillCell(cx + dc, cy + dr);
         }
       }
     }
 
-    // 4 calibration reference cells
-    for (let i = 0; i < 4; i++) {
-      drawCell(CAL_CELLS[i][0], CAL_CELLS[i][1], PALETTE_HEX[i]);
-    }
-
-    // 744 data cells (2 bits each)
+    // 2992 data cells (bit 1 = black, bit 0 = white)
     for (let i = 0; i < DATA_CELLS.length; i++) {
-      const byteIdx = i >>> 2;
-      const shift = 6 - ((i & 3) << 1);
-      const sym = (pkt186[byteIdx] >>> shift) & 3;
-      drawCell(DATA_CELLS[i][0], DATA_CELLS[i][1], PALETTE_HEX[sym]);
+      const bit = (frameBytes[i >>> 3] >>> (7 - (i & 7))) & 1;
+      if (bit) fillCell(DATA_CELLS[i][0], DATA_CELLS[i][1]);
     }
   }
 
   // =========================================================================
-  // 5. OPTICAL DECODER (CORNER FINDER + HOMOGRAPHY + COLOR CALIBRATION)
+  // 6. OPTICAL DECODER (5x5 FINDER + HOMOGRAPHY + LOCAL ADAPTIVE THRESHOLD)
   // =========================================================================
   function solveHomography(srcPts, dstPts) {
-    // Solve 8x8 linear system A * h = b mapping src (grid) -> dst (pixels)
     const A = new Array(8);
     const b = new Float64Array(8);
     for (let i = 0; i < 4; i++) {
-      const [x, y] = srcPts[i];
-      const [u, v] = dstPts[i];
-      A[i * 2] = [x, y, 1, 0, 0, 0, -u * x, -u * y];
-      b[i * 2] = u;
-      A[i * 2 + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y];
-      b[i * 2 + 1] = v;
+      const [x, y] = srcPts[i], [u, v] = dstPts[i];
+      A[i * 2] = [x, y, 1, 0, 0, 0, -u * x, -u * y]; b[i * 2] = u;
+      A[i * 2 + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y]; b[i * 2 + 1] = v;
     }
     for (let col = 0; col < 8; col++) {
       let pivot = col;
@@ -560,11 +704,9 @@
       if (Math.abs(A[pivot][col]) < 1e-9) return null;
       [A[col], A[pivot]] = [A[pivot], A[col]];
       const tb = b[col]; b[col] = b[pivot]; b[pivot] = tb;
-
       const div = A[col][col];
       for (let c = col; c < 8; c++) A[col][c] /= div;
       b[col] /= div;
-
       for (let r = 0; r < 8; r++) {
         if (r === col) continue;
         const f = A[r][col];
@@ -575,142 +717,149 @@
     return [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 1];
   }
 
-  function findCornerInBox(rgba, w, h, x0, y0, x1, y1, cornerType) {
-    // Adaptive threshold inside quadrant, then find the corner-most dark finder centroid
+  function findFinderInQuad(lum, w, h, x0, y0, x1, y1, cornerType) {
+    // 5x5 finder has a 1:1:1:1:1 (B:W:B:W:B) cross-section!
     let minL = 255, maxL = 0;
-    for (let y = y0; y < y1; y += 2) {
-      for (let x = x0; x < x1; x += 2) {
-        const i = (y * w + x) << 2;
-        const lum = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
-        if (lum < minL) minL = lum;
-        if (lum > maxL) maxL = lum;
+    for (let y = y0; y < y1; y += 3) {
+      for (let x = x0; x < x1; x += 3) {
+        const v = lum[y * w + x];
+        if (v < minL) minL = v;
+        if (v > maxL) maxL = v;
       }
     }
     if (maxL - minL < 35) return null;
-    const thresh = minL + (maxL - minL) * 0.45;
+    const thresh = minL + (maxL - minL) * 0.48;
 
-    // Look for bright white center pixel surrounded by dark ring (1:1:1 finder)
+    // Scan horizontal lines for 1:1:1:1:1 (B:W:B:W:B) runs, verify vertically
     let bestScore = -1e9;
-    let bestX = -1, bestY = -1;
-    const step = 2;
-    const rad = Math.max(4, Math.round(w / 42));
+    let bestPt = null;
 
-    for (let y = y0 + rad; y < y1 - rad; y += step) {
-      for (let x = x0 + rad; x < x1 - rad; x += step) {
-        const ci = (y * w + x) << 2;
-        const cLum = (rgba[ci] * 77 + rgba[ci + 1] * 150 + rgba[ci + 2] * 29) >> 8;
-        if (cLum < thresh) continue; // center must be white
+    for (let y = y0 + 8; y < y1 - 8; y += 2) {
+      const rowOff = y * w;
+      const runs = [];
+      let curDark = lum[rowOff + x0] < thresh;
+      let runStart = x0;
+      for (let x = x0 + 1; x < x1; x++) {
+        const d = lum[rowOff + x] < thresh;
+        if (d !== curDark) {
+          runs.push({ dark: curDark, len: x - runStart, start: runStart, end: x });
+          curDark = d;
+          runStart = x;
+        }
+      }
+      runs.push({ dark: curDark, len: x1 - runStart, start: runStart, end: x1 });
 
-        // Check 4 cardinal neighbors at distance `rad` (must be dark)
-        const n1 = ((y - rad) * w + x) << 2;
-        const n2 = ((y + rad) * w + x) << 2;
-        const n3 = (y * w + (x - rad)) << 2;
-        const n4 = (y * w + (x + rad)) << 2;
-        const l1 = (rgba[n1] * 77 + rgba[n1 + 1] * 150 + rgba[n1 + 2] * 29) >> 8;
-        const l2 = (rgba[n2] * 77 + rgba[n2 + 1] * 150 + rgba[n2 + 2] * 29) >> 8;
-        const l3 = (rgba[n3] * 77 + rgba[n3 + 1] * 150 + rgba[n3 + 2] * 29) >> 8;
-        const l4 = (rgba[n4] * 77 + rgba[n4 + 1] * 150 + rgba[n4 + 2] * 29) >> 8;
+      for (let i = 0; i <= runs.length - 5; i++) {
+        if (!runs[i].dark) continue; // Must be B-W-B-W-B
+        const l0 = runs[i].len, l1 = runs[i + 1].len, l2 = runs[i + 2].len, l3 = runs[i + 3].len, l4 = runs[i + 4].len;
+        const total = l0 + l1 + l2 + l3 + l4;
+        if (total < 14 || total > (x1 - x0) * 0.45) continue;
+        const unit = total / 5;
+        const tol = unit * 0.65;
+        if (Math.abs(l0 - unit) > tol || Math.abs(l1 - unit) > tol ||
+            Math.abs(l2 - unit) > tol || Math.abs(l3 - unit) > tol || Math.abs(l4 - unit) > tol) continue;
 
-        if (l1 < thresh && l2 < thresh && l3 < thresh && l4 < thresh) {
-          // Prefer the finder closest to its expected outer corner
+        const cx = Math.round((runs[i + 2].start + runs[i + 2].end) * 0.5);
+        const u = Math.max(2, Math.round(unit));
+        const u2 = Math.max(4, Math.round(unit * 2));
+        if (y - u2 < y0 || y + u2 >= y1) continue;
+
+        // Vertical check: center dark, +-1u white, +-2u dark
+        if (lum[(y - u) * w + cx] >= thresh && lum[(y + u) * w + cx] >= thresh &&
+            lum[(y - u2) * w + cx] < thresh && lum[(y + u2) * w + cx] < thresh) {
           let bias = 0;
-          if (cornerType === 0) bias = -(x + y);
-          else if (cornerType === 1) bias = (x - y);
-          else if (cornerType === 2) bias = (-x + y);
-          else bias = (x + y);
-          const contrast = cLum - (l1 + l2 + l3 + l4) * 0.25;
-          const score = contrast * 2 + bias * 0.4;
+          if (cornerType === 0) bias = -(cx + y);
+          else if (cornerType === 1) bias = (cx - y);
+          else if (cornerType === 2) bias = (-cx + y);
+          else bias = (cx + y);
+          const score = bias;
           if (score > bestScore) {
             bestScore = score;
-            bestX = x;
-            bestY = y;
+            bestPt = [cx, y, u];
           }
         }
       }
     }
-    if (bestX < 0) return null;
+    if (!bestPt) return null;
 
-    // Refine centroid of white center hole
+    // Refine center of the dark 1x1 center dot
+    const [bx, by, u] = bestPt;
+    const rad = Math.max(2, Math.round(u * 0.8));
     let sx = 0, sy = 0, cnt = 0;
-    const rRef = Math.max(2, Math.floor(rad * 0.7));
-    for (let dy = -rRef; dy <= rRef; dy++) {
-      for (let dx = -rRef; dx <= rRef; dx++) {
-        const px = bestX + dx, py = bestY + dy;
-        const i = (py * w + px) << 2;
-        const lum = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
-        if (lum >= thresh) { sx += px; sy += py; cnt++; }
-      }
-    }
-    return cnt > 0 ? [sx / cnt, sy / cnt] : [bestX, bestY];
-  }
-
-  function sampleRGB(rgba, w, h, u, v) {
-    const cx = Math.round(u), cy = Math.round(v);
-    let r = 0, g = 0, b = 0, cnt = 0;
-    for (let dy = -1; dy <= 1; dy++) {
-      const py = cy + dy;
+    for (let dy = -rad; dy <= rad; dy++) {
+      const py = by + dy;
       if (py < 0 || py >= h) continue;
-      for (let dx = -1; dx <= 1; dx++) {
-        const px = cx + dx;
+      for (let dx = -rad; dx <= rad; dx++) {
+        const px = bx + dx;
         if (px < 0 || px >= w) continue;
-        const i = (py * w + px) << 2;
-        r += rgba[i]; g += rgba[i + 1]; b += rgba[i + 2];
-        cnt++;
+        if (lum[py * w + px] < thresh) { sx += px; sy += py; cnt++; }
       }
     }
-    return cnt > 0 ? [r / cnt, g / cnt, b / cnt] : [0, 0, 0];
+    return cnt > 0 ? [sx / cnt, sy / cnt] : [bx, by];
   }
 
   function decodeCameraFrame(rgba, w, h) {
+    // Convert to grayscale luminance buffer
+    const lum = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
+      lum[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+    }
+
     const hw = w >> 1, hh = h >> 1;
-    const cTL = findCornerInBox(rgba, w, h, 0, 0, hw, hh, 0);
-    const cTR = findCornerInBox(rgba, w, h, hw, 0, w, hh, 1);
-    const cBL = findCornerInBox(rgba, w, h, 0, hh, hw, h, 2);
-    const cBR = findCornerInBox(rgba, w, h, hw, hh, w, h, 3);
+    const cTL = findFinderInQuad(lum, w, h, 0, 0, hw, hh, 0);
+    const cTR = findFinderInQuad(lum, w, h, hw, 0, w, hh, 1);
+    const cBL = findFinderInQuad(lum, w, h, 0, hh, hw, h, 2);
+    const cBR = findFinderInQuad(lum, w, h, hw, hh, w, h, 3);
     if (!cTL || !cTR || !cBL || !cBR) return { corners: [cTL, cTR, cBL, cBR], pkt: null };
 
-    // Finder centers in grid coordinates: (1.5, 1.5), (GRID-1.5, 1.5), etc.
+    // Finder centers in grid coordinates: (2.5, 2.5), (GRID-2.5, 2.5), etc.
     const H = solveHomography(
-      [[1.5, 1.5], [GRID - 1.5, 1.5], [1.5, GRID - 1.5], [GRID - 1.5, GRID - 1.5]],
+      [[2.5, 2.5], [GRID - 2.5, 2.5], [2.5, GRID - 2.5], [GRID - 2.5, GRID - 2.5]],
       [cTL, cTR, cBL, cBR]
     );
     if (!H) return { corners: [cTL, cTR, cBL, cBR], pkt: null };
 
-    const mapPt = (gx, gy) => {
-      const d = H[6] * gx + H[7] * gy + 1;
-      return [(H[0] * gx + H[1] * gy + H[2]) / d, (H[3] * gx + H[4] * gy + H[5]) / d];
-    };
-
-    // Sample 4 calibration reference colors
-    const refs = new Array(4);
-    for (let i = 0; i < 4; i++) {
-      const [u, v] = mapPt(CAL_CELLS[i][0] + 0.5, CAL_CELLS[i][1] + 0.5);
-      refs[i] = sampleRGB(rgba, w, h, u, v);
-    }
-
-    // Read 744 data cells -> 186 bytes
-    const raw = new Uint8Array(PKT_BYTES);
-    for (let i = 0; i < DATA_CELLS.length; i++) {
-      const [u, v] = mapPt(DATA_CELLS[i][0] + 0.5, DATA_CELLS[i][1] + 0.5);
-      const rgb = sampleRGB(rgba, w, h, u, v);
-      let bestSym = 0, bestDist = 1e18;
-      for (let s = 0; s < 4; s++) {
-        const dr = rgb[0] - refs[s][0];
-        const dg = rgb[1] - refs[s][1];
-        const db = rgb[2] - refs[s][2];
-        const d = dr * dr + dg * dg + db * db;
-        if (d < bestDist) { bestDist = d; bestSym = s; }
+    // Sample all 56x56 cell luminances
+    const cellLum = new Float32Array(GRID * GRID);
+    for (let r = 0; r < GRID; r++) {
+      const gy = r + 0.5;
+      for (let c = 0; c < GRID; c++) {
+        const gx = c + 0.5;
+        const d = H[6] * gx + H[7] * gy + 1;
+        const u = Math.round((H[0] * gx + H[1] * gy + H[2]) / d);
+        const v = Math.round((H[3] * gx + H[4] * gy + H[5]) / d);
+        if (u >= 0 && u < w && v >= 0 && v < h) {
+          cellLum[r * GRID + c] = lum[v * w + u];
+        }
       }
-      const byteIdx = i >>> 2;
-      const shift = 6 - ((i & 3) << 1);
-      raw[byteIdx] |= (bestSym << shift);
     }
 
-    return { corners: [cTL, cTR, cBL, cBR], pkt: parsePacket(raw) };
+    // Local 7x7 cell-window mean threshold (cancels uneven glare/vignetting)
+    const frameBytes = new Uint8Array(FRAME_BYTES);
+    for (let i = 0; i < DATA_CELLS.length; i++) {
+      const c = DATA_CELLS[i][0];
+      const r = DATA_CELLS[i][1];
+      let sum = 0, cnt = 0;
+      const r0 = Math.max(0, r - 3), r1 = Math.min(GRID - 1, r + 3);
+      const c0 = Math.max(0, c - 3), c1 = Math.min(GRID - 1, c + 3);
+      for (let rr = r0; rr <= r1; rr++) {
+        const off = rr * GRID;
+        for (let cc = c0; cc <= c1; cc++) {
+          sum += cellLum[off + cc];
+          cnt++;
+        }
+      }
+      const localMean = sum / cnt;
+      if (cellLum[r * GRID + c] < localMean) {
+        frameBytes[i >>> 3] |= (1 << (7 - (i & 7)));
+      }
+    }
+
+    return { corners: [cTL, cTR, cBL, cBR], pkt: parseFrameBytes(frameBytes) };
   }
 
   // =========================================================================
-  // 6. UI WIRING
+  // 7. UI WIRING
   // =========================================================================
   const netPill = document.getElementById('net-pill');
   const screenHome = document.getElementById('screen-home');
@@ -742,13 +891,14 @@
 
   let camStream = null;
   let scanRaf = 0;
-  let workCanvas = document.createElement('canvas');
-  workCanvas.width = 480;
-  workCanvas.height = 480;
-  let workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+  const workCanvas = document.createElement('canvas');
+  workCanvas.width = 540;
+  workCanvas.height = 540;
+  const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
   let rxJob = null;
   let receivedFile = null;
   let rxStartTime = 0;
+  let totalFixed = 0;
 
   function updateNetPill() {
     const off = !navigator.onLine;
@@ -810,11 +960,11 @@
       const transferId = 1 + Math.floor(Math.random() * 65533);
       const fullCrc = crc32(data, 0, data.length);
       const headerPiece = buildHeaderPiece(data.length, fullCrc, gzip, file.name, file.type);
-      const headerPkt = buildPacket(transferId, HEADER_SEQ, headerPiece);
+      const headerFrame = buildFrameBytes(transferId, HEADER_SEQ, headerPiece);
 
-      txJob = { transferId, plainPieces, k, headerPkt, filename: file.name, bytes: data.length, rawBytes: raw.length, gzip };
+      txJob = { transferId, plainPieces, k, headerFrame, filename: file.name, bytes: data.length, gzip };
       txFrameIdx = 0;
-      drawFrame(txCtx, txCanvas.width, headerPkt);
+      drawFrame(txCtx, txCanvas.width, headerFrame);
       btnTx.disabled = false;
 
       const fps = Number(fpsSelect.value);
@@ -838,17 +988,16 @@
     const fps = Number(fpsSelect.value);
 
     const tick = () => {
-      // Every 10th frame is a header so receiver can join anytime
-      let pkt;
+      let frame;
       if (txFrameIdx % 10 === 0) {
-        pkt = txJob.headerPkt;
+        frame = txJob.headerFrame;
       } else {
         const dataIdx = txFrameIdx - Math.floor(txFrameIdx / 10) - 1;
         const seq = dataIdx < txJob.k ? dataIdx : (txJob.k + ((dataIdx - txJob.k) % 60000));
         const piece = makeFountainPiece(seq, txJob.plainPieces);
-        pkt = buildPacket(txJob.transferId, seq, piece);
+        frame = buildFrameBytes(txJob.transferId, seq, piece);
       }
-      drawFrame(txCtx, txCanvas.width, pkt);
+      drawFrame(txCtx, txCanvas.width, frame);
       txFrameIdx++;
       sendSub.textContent = `Sending frame #${txFrameIdx} (${fps} FPS)`;
     };
@@ -873,6 +1022,7 @@
     rxJob = null;
     receivedFile = null;
     rxStartTime = 0;
+    totalFixed = 0;
     scanPct.textContent = '0%';
     scanStatus.textContent = 'Point camera at the flashing square.';
     scanSub.textContent = '';
@@ -890,7 +1040,7 @@
 
     try {
       camStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 720 }, height: { ideal: 720 } },
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1080 }, height: { ideal: 1080 } },
         audio: false
       });
       rxVideo.srcObject = camStream;
@@ -903,28 +1053,28 @@
           const vw = rxVideo.videoWidth, vh = rxVideo.videoHeight;
           const side = Math.min(vw, vh);
           const sx = (vw - side) >> 1, sy = (vh - side) >> 1;
-          workCtx.drawImage(rxVideo, sx, sy, side, side, 0, 0, 480, 480);
-          const imgData = workCtx.getImageData(0, 0, 480, 480);
-          const res = decodeCameraFrame(imgData.data, 480, 480);
+          workCtx.drawImage(rxVideo, sx, sy, side, side, 0, 0, 540, 540);
+          const imgData = workCtx.getImageData(0, 0, 540, 540);
+          const res = decodeCameraFrame(imgData.data, 540, 540);
 
-          // Draw corner lock overlay
-          rxOverlayCtx.clearRect(0, 0, 480, 480);
-          rxOverlayCtx.strokeStyle = 'rgba(255,214,10,0.45)';
+          rxOverlayCtx.clearRect(0, 0, 540, 540);
+          rxOverlayCtx.strokeStyle = 'rgba(255,214,10,0.4)';
           rxOverlayCtx.lineWidth = 2;
-          rxOverlayCtx.strokeRect(24, 24, 432, 432);
+          rxOverlayCtx.strokeRect(24, 24, 492, 492);
 
           if (res.corners) {
             for (const pt of res.corners) {
               if (!pt) continue;
               rxOverlayCtx.fillStyle = res.pkt ? '#00e640' : '#ffd60a';
               rxOverlayCtx.beginPath();
-              rxOverlayCtx.arc(pt[0], pt[1], 7, 0, Math.PI * 2);
+              rxOverlayCtx.arc(pt[0], pt[1], 8, 0, Math.PI * 2);
               rxOverlayCtx.fill();
             }
           }
 
           if (res.pkt) {
             const p = res.pkt;
+            totalFixed += p.fixedBytes;
             if (p.seq === HEADER_SEQ) {
               const hdr = parseHeaderPiece(p.piece);
               if (hdr && (!rxJob || rxJob.transferId !== p.transferId)) {
@@ -946,7 +1096,7 @@
                 const elapsed = Math.max(0.1, (performance.now() - rxStartTime) / 1000);
                 const kbps = ((rxJob.solver.solvedCount * PIECE_BYTES) / 1024 / elapsed).toFixed(1);
                 scanStatus.textContent = `${rxJob.solver.solvedCount} of ${rxJob.solver.k} pieces`;
-                scanSub.textContent = `${rxJob.filename} · ${kbps} KB/s`;
+                scanSub.textContent = `${rxJob.filename} · ${kbps} KB/s · RS repaired ${totalFixed}B`;
 
                 if (rxJob.solver.solvedCount === rxJob.solver.k) {
                   const assembled = rxJob.solver.assemble(rxJob.totalLen);
